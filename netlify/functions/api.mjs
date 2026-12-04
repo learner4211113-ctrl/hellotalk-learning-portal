@@ -92,7 +92,7 @@ export default async function handler(req) {
       const rateKey = await loginRateKey(req, "teacher");
       if (!constantTimeEqual(password || "", expected)) { await failedLogin(rateKey); return json({ error: "Incorrect teacher password." }, 401); }
       await store.delete(rateKey);
-      const user = { id: "teacher-ayesha", name: "Ayesha", role: "teacher" };
+      const user = { id: "teacher-ayesha", name: "Nurzati Iwani Othman Nurbanu", role: "teacher" };
       return json({ user }, 200, { "Set-Cookie": cookie(sessionFor(user)) });
     }
     if (req.method === "POST" && action === "login") {
@@ -237,3 +237,4 @@ export default async function handler(req) {
     if (stateLock) await releaseStateLock(stateLock);
   }
 }
+
