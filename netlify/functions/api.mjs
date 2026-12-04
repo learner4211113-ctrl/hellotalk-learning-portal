@@ -72,7 +72,8 @@ export default async function handler(req) {
   const session = getSession(req);
   let stateLock = null;
   try {
-    if ((req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-submit"].includes(action)) || (req.method === "GET" && ["data", "progress", "attendance"].includes(action))) stateLock = await acquireStateLock();
+    // Dashboard reads are issued concurrently. Lock only mutations to avoid serializing reads.
+    if (req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-submit"].includes(action)) stateLock = await acquireStateLock();
     if (req.method === "GET" && action === "session") return json({ user: session ? { id: session.id, name: session.name, role: session.role } : null });
     if (req.method === "POST" && action === "register") {
       const { name, password } = await req.json();
