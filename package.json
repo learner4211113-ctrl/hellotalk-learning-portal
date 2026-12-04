@@ -1,0 +1,7 @@
+{
+  "name": "hellotalk-learning-portal",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": { "@netlify/blobs": "^11.1.7" }
+}
