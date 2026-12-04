@@ -1,0 +1,239 @@
+import { getStore } from "@netlify/blobs";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+
+const COOKIE = "ht_session";
+const SESSION_SECONDS = 60 * 60 * 10;
+const FILE_LIMIT = 4 * 1024 * 1024;
+const seeds = [
+  ["professional-english", "Professional English & Workplace Communication", "💼", "All levels · 8 units", "Build confidence for emails, meetings, presentations, and everyday workplace conversations."],
+  ["ielts-preparation", "IELTS Preparation", "🎯", "Intermediate · 10 units", "Prepare for all four IELTS sections with practical strategies and guided practice."],
+  ["english-beginners", "English for Beginners", "🌱", "Beginner · 12 units", "Start speaking, reading, and writing English with clear lessons and friendly practice."],
+  ["english-advanced", "English for Advanced", "✨", "Advanced · 8 units", "Sharpen fluency, vocabulary, critical reading, and nuanced written communication."],
+  ["programming-work-skills", "Programming for Work Skills", "💻", "Beginner friendly · 6 units", "Learn practical coding concepts and digital problem solving for the modern workplace."],
+  ["academic-writing", "Academic Writing", "📚", "Intermediate · 7 units", "Plan and write clear academic paragraphs, essays, and research summaries."],
+];
+const store = getStore("hellotalk-learning-portal", { region: "ap-southeast-1" });
+const uid = () => randomBytes(12).toString("hex");
+const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers } });
+
+async function load() {
+  let state = await store.get("portal-state", { type: "json" });
+  if (!state) {
+    state = {
+      courses: seeds.map(([id, name, icon, level, description]) => ({ id, name, icon, level, description, enrolled: [], requests: [], materials: [], quizzes: [], assignments: [], sessions: [] })),
+      users: [], submissions: [],
+    };
+    await save(state);
+  }
+  state.users ??= [];
+  state.submissions ??= [];
+  state.attempts ??= [];
+  for (const c of state.courses) { c.enrolled ??= []; c.requests ??= []; c.materials ??= []; c.quizzes ??= []; c.assignments ??= []; c.sessions ??= []; }
+  return state;
+}
+const save = state => store.set("portal-state", JSON.stringify(state));
+async function acquireStateLock() {
+  const id = uid();
+  for (let tries = 0; tries < 80; tries++) {
+    try {
+      const result = await store.set("portal-write-lock", JSON.stringify({ id, at: Date.now() }), { onlyIfNew: true });
+      if (result.modified) return id;
+    } catch { /* another function may hold the lock */ }
+    const current = await store.get("portal-write-lock", { type: "json" });
+    if (current?.at && Date.now() - current.at > 30000) { await store.delete("portal-write-lock"); continue; }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw Object.assign(new Error("The portal is busy. Please try again."), { status: 503 });
+}
+async function releaseStateLock(id) { try { const current = await store.get("portal-write-lock", { type: "json" }); if (current?.id === id) await store.delete("portal-write-lock"); } catch { /* lock will expire */ } }
+function passwordHash(password, salt) { return scryptSync(password, salt, 64).toString("hex"); }
+function constantTimeEqual(a, b) { const aa = Buffer.from(String(a)); const bb = Buffer.from(String(b)); return aa.length === bb.length && timingSafeEqual(aa, bb); }
+async function loginRateKey(req, login) {
+  const ip = req.headers.get("x-nf-client-connection-ip") || req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  const digest = createHash("sha256").update(`${ip}|${String(login).toLocaleLowerCase()}`).digest("hex");
+  const key = `login-attempts/${digest}`, record = await store.get(key, { type: "json" });
+  if (record?.start && Date.now() - record.start < 15 * 60 * 1000 && record.count >= 10) throw Object.assign(new Error("Too many sign-in attempts. Try again in 15 minutes."), { status: 429 });
+  return key;
+}
+async function failedLogin(key) { const old = await store.get(key, { type: "json" }), fresh = !old?.start || Date.now() - old.start >= 15 * 60 * 1000; await store.set(key, JSON.stringify({ start: fresh ? Date.now() : old.start, count: fresh ? 1 : (old.count || 0) + 1 })); }
+function sign(payload) { const secret = process.env.SESSION_SECRET; if (!secret || secret.length < 32) throw new Error("SESSION_SECRET must be configured in Netlify."); const body = Buffer.from(JSON.stringify(payload)).toString("base64url"); const sig = createHmac("sha256", secret).update(body).digest("base64url"); return `${body}.${sig}`; }
+function verify(token) { try { const [body, sig] = token.split("."); const expected = createHmac("sha256", process.env.SESSION_SECRET).update(body).digest(); const given = Buffer.from(sig, "base64url"); if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null; const session = JSON.parse(Buffer.from(body, "base64url").toString()); return session.exp > Date.now() ? session : null; } catch { return null; } }
+function cookie(value, maxAge = SESSION_SECONDS) { return `${COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`; }
+function sessionFor(user) { return sign({ id: user.id, name: user.name, role: user.role, exp: Date.now() + SESSION_SECONDS * 1000 }); }
+function getSession(req) { const raw = req.headers.get("cookie") || ""; const token = raw.split(";").map(x => x.trim()).find(x => x.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1); return token ? verify(token) : null; }
+function requireRole(session, role) { if (!session) throw Object.assign(new Error("Please sign in."), { status: 401 }); if (role && session.role !== role) throw Object.assign(new Error("You do not have permission for this action."), { status: 403 }); }
+function byCourse(state, id) { const c = state.courses.find(x => x.id === id); if (!c) throw Object.assign(new Error("Course not found."), { status: 404 }); return c; }
+function validName(value) { return typeof value === "string" && value.trim().length >= 2 && value.trim().length <= 60; }
+function safeCourse(c) { return { ...c, requests: c.requests.map(({ userId, name }) => ({ userId, name })) }; }
+
+export default async function handler(req) {
+  const url = new URL(req.url);
+  const action = url.searchParams.get("action");
+  const session = getSession(req);
+  let stateLock = null;
+  try {
+    if ((req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-submit"].includes(action)) || (req.method === "GET" && ["data", "progress", "attendance"].includes(action))) stateLock = await acquireStateLock();
+    if (req.method === "GET" && action === "session") return json({ user: session ? { id: session.id, name: session.name, role: session.role } : null });
+    if (req.method === "POST" && action === "register") {
+      const { name, password } = await req.json();
+      if (!validName(name) || typeof password !== "string" || password.length < 10 || password.length > 200) return json({ error: "Use your HelloTalk name/ID and a password of at least 10 characters." }, 400);
+      if (["ayesha", "teacher"].includes(name.trim().toLocaleLowerCase())) return json({ error: "That ID is reserved." }, 409);
+      const state = await load(), normalized = name.trim().toLocaleLowerCase();
+      if (state.users.some(u => u.key === normalized)) return json({ error: "That student ID already has an account. Sign in instead." }, 409);
+      const user = { id: uid(), key: normalized, name: name.trim(), role: "student", salt: randomBytes(16).toString("hex") };
+      user.password = passwordHash(password, user.salt);
+      state.users.push(user); await save(state);
+      return json({ user: { id: user.id, name: user.name, role: user.role } }, 201, { "Set-Cookie": cookie(sessionFor(user)) });
+    }
+    if (req.method === "POST" && action === "teacher-login") {
+      const { password } = await req.json();
+      const expected = process.env.TEACHER_PASSWORD;
+      if (!expected || expected.length < 12) return json({ error: "Teacher sign-in is not configured yet." }, 503);
+      const rateKey = await loginRateKey(req, "teacher");
+      if (!constantTimeEqual(password || "", expected)) { await failedLogin(rateKey); return json({ error: "Incorrect teacher password." }, 401); }
+      await store.delete(rateKey);
+      const user = { id: "teacher-ayesha", name: "Ayesha", role: "teacher" };
+      return json({ user }, 200, { "Set-Cookie": cookie(sessionFor(user)) });
+    }
+    if (req.method === "POST" && action === "login") {
+      const { name, password } = await req.json();
+      if (["ayesha", "teacher"].includes(String(name || "").trim().toLocaleLowerCase())) return json({ error: "Use the private teacher sign-in page." }, 403);
+      const state = await load();
+      const rateKey = await loginRateKey(req, name || "");
+      const u = state.users.find(x => x.key === String(name || "").trim().toLocaleLowerCase());
+      if (!u || !constantTimeEqual(passwordHash(String(password || ""), u.salt), u.password)) { await failedLogin(rateKey); return json({ error: "Incorrect student ID or password." }, 401); }
+      await store.delete(rateKey);
+      return json({ user: { id: u.id, name: u.name, role: "student" } }, 200, { "Set-Cookie": cookie(sessionFor(u)) });
+    }
+    if (req.method === "POST" && action === "logout") return json({ ok: true }, 200, { "Set-Cookie": cookie("", 0) });
+    if (!session) return json({ error: "Please sign in to continue." }, 401);
+    const state = await load();
+
+    if (req.method === "GET" && action === "data") {
+      const courses = state.courses.map(c => {
+        const data = safeCourse(c);
+        if (session.role !== "teacher") {
+          data.requests = c.requests.filter(r => r.userId === session.id).map(({ userId, name }) => ({ userId, name }));
+          data.enrolled = c.enrolled.includes(session.id) ? [session.id] : [];
+          data.materials = c.enrolled.includes(session.id) ? c.materials.map(({ doneBy = [], ...m }) => ({ ...m, doneBy: doneBy.includes(session.id) ? [session.id] : [] })) : [];
+          data.quizzes = c.enrolled.includes(session.id) ? c.quizzes.map(({ id, title, minutes, closes, questions }) => ({ id, title, minutes, closes, questionCount: questions.length })) : [];
+          data.assignments = c.enrolled.includes(session.id) ? c.assignments : [];
+          data.sessions = c.enrolled.includes(session.id) ? c.sessions.map(x => ({ id: x.id, title: x.title, closes: x.closes })) : [];
+        }
+        return data;
+      });
+      const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(({ fileKey, ...x }) => x);
+      return json({ user: { id: session.id, name: session.name, role: session.role }, courses, submissions });
+    }
+    if (req.method === "POST" && action === "course-create") {
+      requireRole(session, "teacher"); const body = await req.json();
+      if (!body.name?.trim()) return json({ error: "Course name is required." }, 400);
+      const c = { id: uid(), name: body.name.trim().slice(0, 120), icon: String(body.icon || "📘").slice(0, 8), level: String(body.level || "All levels").slice(0, 80), description: String(body.description || "").slice(0, 800), enrolled: [], requests: [], materials: [], quizzes: [], assignments: [], sessions: [] };
+      state.courses.push(c); await save(state); return json({ course: c }, 201);
+    }
+    if (req.method === "POST" && action === "course-request") {
+      requireRole(session, "student"); const { courseId } = await req.json(), c = byCourse(state, courseId);
+      if (c.enrolled.includes(session.id)) return json({ error: "You are already enrolled." }, 409);
+      if (!c.requests.some(r => r.userId === session.id)) c.requests.push({ id: uid(), userId: session.id, name: session.name, date: new Date().toISOString() });
+      await save(state); return json({ ok: true });
+    }
+    if (req.method === "POST" && action === "course-approve") {
+      requireRole(session, "teacher"); const { courseId, userId, accept } = await req.json(), c = byCourse(state, courseId);
+      const request = c.requests.find(r => r.userId === userId); if (!request) return json({ error: "Request not found." }, 404);
+      c.requests = c.requests.filter(r => r.userId !== userId); if (accept && !c.enrolled.includes(userId)) c.enrolled.push(userId);
+      await save(state); return json({ ok: true });
+    }
+    if (req.method === "POST" && action === "material-upload") {
+      requireRole(session, "teacher"); const { courseId, title, type, filename, mime, data } = await req.json(), c = byCourse(state, courseId);
+      const bytes = Buffer.from(String(data || ""), "base64");
+      if (!title?.trim() || !bytes.length || bytes.length > FILE_LIMIT) return json({ error: "Choose a file up to 4 MB and enter a title." }, 400);
+      if (!(mime === "application/pdf" || String(mime).startsWith("video/") || ["application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(mime))) return json({ error: "Only PDF, presentation, document, or video files are allowed." }, 415);
+      const id = uid(), fileKey = `materials/${id}`; await store.set(fileKey, new Blob([bytes], { type: mime || "application/octet-stream" }));
+      c.materials.push({ id, fileKey, title: title.trim().slice(0, 160), type: String(type || "Lecture Slides"), filename: String(filename || "download").slice(0, 180), mime: String(mime || "application/octet-stream"), date: new Date().toISOString(), doneBy: [] });
+      await save(state); return json({ ok: true }, 201);
+    }
+    if (req.method === "GET" && action === "file") {
+      const id = url.searchParams.get("id"); let found = null, allowed = session.role === "teacher";
+      for (const c of state.courses) { const m = c.materials.find(x => x.id === id); if (m) { found = m; allowed ||= c.enrolled.includes(session.id); break; } }
+      if (!found) { const sub = state.submissions.find(x => x.id === id); if (sub) { found = sub; allowed ||= sub.userId === session.id; } }
+      if (!found || !allowed) return json({ error: "File not found or access denied." }, 404);
+      const blob = await store.get(found.fileKey, { type: "blob" }); if (!blob) return json({ error: "File is no longer available." }, 404);
+      return new Response(blob, { headers: { "Content-Type": found.mime || "application/octet-stream", "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(found.filename || found.title || "download")}`, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
+    }
+    if (req.method === "POST" && action === "material-done") {
+      requireRole(session, "student"); const { courseId, materialId } = await req.json(), c = byCourse(state, courseId);
+      if (!c.enrolled.includes(session.id)) return json({ error: "Enroll in this course first." }, 403);
+      const m = c.materials.find(x => x.id === materialId); if (!m) return json({ error: "Material not found." }, 404);
+      m.doneBy ??= []; m.doneBy.includes(session.id) ? m.doneBy = m.doneBy.filter(x => x !== session.id) : m.doneBy.push(session.id); await save(state); return json({ done: m.doneBy.includes(session.id) });
+    }
+    if (req.method === "POST" && action === "attendance-create") {
+      requireRole(session, "teacher"); const { courseId, title, closes } = await req.json(), c = byCourse(state, courseId);
+      const code = String(randomBytes(4).readUInt32BE(0) % 1000000).padStart(6, "0"), end = closes ? new Date(closes).toISOString() : new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+      c.sessions.push({ id: uid(), title: String(title || "Class session").slice(0, 120), code, closes: end, records: [] }); await save(state); return json({ code, closes: end }, 201);
+    }
+    if (req.method === "POST" && action === "attendance-checkin") {
+      requireRole(session, "student"); const { courseId, code } = await req.json(), c = byCourse(state, courseId);
+      if (!c.enrolled.includes(session.id)) return json({ error: "You must be enrolled in this course." }, 403);
+      const live = c.sessions.find(s => s.code === String(code).trim() && new Date(s.closes) > new Date()); if (!live) return json({ error: "That attendance code is not active." }, 404);
+      if (live.records.some(r => r.userId === session.id)) return json({ error: "Attendance is already recorded for this session." }, 409);
+      live.records.push({ userId: session.id, name: session.name, time: new Date().toISOString() }); await save(state); return json({ ok: true });
+    }
+    if (req.method === "POST" && action === "quiz-create") {
+      requireRole(session, "teacher"); const body = await req.json(), c = byCourse(state, body.courseId);
+      if (!body.title?.trim() || !Array.isArray(body.questions) || !body.questions.length) return json({ error: "Add a title and at least one question." }, 400);
+      const quiz = { id: uid(), title: body.title.trim().slice(0, 160), minutes: Math.min(180, Math.max(1, Number(body.minutes) || 20)), closes: body.closes || "", questions: body.questions.slice(0, 60).map(q => ({ question: String(q.question || "").slice(0, 500), options: (q.options || []).slice(0, 6).map(x => String(x).slice(0, 240)), answer: Math.max(0, Number(q.answer) || 0) })) };
+      if (quiz.questions.some(q => !q.question || q.options.length < 2 || q.answer >= q.options.length)) return json({ error: "Every quiz question needs text, two choices, and a valid correct answer." }, 400);
+      c.quizzes.push(quiz); await save(state); return json({ ok: true }, 201);
+    }
+    if (req.method === "POST" && action === "quiz-start") {
+      requireRole(session, "student"); const { courseId, quizId } = await req.json(), c = byCourse(state, courseId), quiz = c.quizzes.find(x => x.id === quizId);
+      if (!c.enrolled.includes(session.id) || !quiz) return json({ error: "Quiz not found or unavailable." }, 404);
+      if (quiz.closes && new Date(quiz.closes) < new Date()) return json({ error: "This quiz is closed." }, 410);
+      if (state.submissions.some(s => s.userId === session.id && s.itemId === quizId)) return json({ error: "This quiz has already been submitted." }, 409);
+      let attempt = state.attempts.find(x => x.userId === session.id && x.quizId === quizId);
+      if (!attempt) { const startedAt = Date.now(); attempt = { id: uid(), userId: session.id, quizId, courseId, startedAt, expiresAt: startedAt + quiz.minutes * 60000 }; state.attempts.push(attempt); await save(state); }
+      if (Date.now() > attempt.expiresAt) return json({ error: "Your quiz time has ended." }, 410);
+      return json({ title: quiz.title, expiresAt: attempt.expiresAt, questions: quiz.questions.map(q => ({ question: q.question, options: q.options })) });
+    }
+    if (req.method === "POST" && action === "quiz-submit") {
+      requireRole(session, "student"); const { courseId, quizId, answers } = await req.json(), c = byCourse(state, courseId), quiz = c.quizzes.find(x => x.id === quizId);
+      if (!c.enrolled.includes(session.id) || !quiz) return json({ error: "Quiz not found or not available to you." }, 404);
+      if (quiz.closes && new Date(quiz.closes) < new Date()) return json({ error: "This quiz is closed." }, 410);
+      if (state.submissions.some(s => s.userId === session.id && s.itemId === quizId)) return json({ error: "This quiz has already been submitted." }, 409);
+      const attempt = state.attempts.find(x => x.userId === session.id && x.quizId === quizId); if (!attempt || Date.now() > attempt.expiresAt) return json({ error: "The quiz timer expired. Your attempt was not accepted." }, 410);
+      const score = quiz.questions.reduce((n, q, i) => n + (Number(answers?.[i]) === q.answer ? 1 : 0), 0);
+      state.submissions.push({ id: uid(), userId: session.id, name: session.name, itemId: quizId, type: "Quiz", title: quiz.title, courseId, courseName: c.name, score, total: quiz.questions.length, date: new Date().toISOString() }); await save(state); return json({ score, total: quiz.questions.length });
+    }
+    if (req.method === "POST" && action === "assignment-create") {
+      requireRole(session, "teacher"); const body = await req.json(), c = byCourse(state, body.courseId);
+      if (!body.title?.trim() || !body.closes) return json({ error: "Enter an assignment name and closing deadline." }, 400);
+      c.assignments.push({ id: uid(), title: body.title.trim().slice(0, 160), instructions: String(body.instructions || "").slice(0, 2000), format: body.format || "PDF or video", closes: new Date(body.closes).toISOString() }); await save(state); return json({ ok: true }, 201);
+    }
+    if (req.method === "POST" && action === "assignment-submit") {
+      requireRole(session, "student"); const body = await req.json(), c = byCourse(state, body.courseId), a = c.assignments.find(x => x.id === body.assignmentId);
+      if (!a || !c.enrolled.includes(session.id)) return json({ error: "Assignment not found or unavailable." }, 404);
+      if (new Date(a.closes) < new Date()) return json({ error: "The submission deadline has passed." }, 410);
+      if (state.submissions.some(s => s.userId === session.id && s.itemId === a.id)) return json({ error: "You already submitted this assignment." }, 409);
+      const bytes = Buffer.from(String(body.data || ""), "base64"); if (!bytes.length || bytes.length > FILE_LIMIT) return json({ error: "Choose a file up to 4 MB." }, 400);
+      if (!(body.mime === "application/pdf" || String(body.mime).startsWith("video/"))) return json({ error: "Assignments must be a PDF or video." }, 415);
+      if (a.format === "PDF" && body.mime !== "application/pdf") return json({ error: "This assignment accepts PDF files only." }, 415);
+      if (a.format === "Video" && !String(body.mime).startsWith("video/")) return json({ error: "This assignment accepts video files only." }, 415);
+      const id = uid(), fileKey = `submissions/${id}`; await store.set(fileKey, new Blob([bytes], { type: body.mime || "application/octet-stream" }));
+      state.submissions.push({ id, fileKey, userId: session.id, name: session.name, itemId: a.id, type: "Assignment", title: a.title, courseId: c.id, courseName: c.name, filename: String(body.filename || "submission"), mime: String(body.mime || "application/octet-stream"), date: new Date().toISOString() }); await save(state); return json({ ok: true }, 201);
+    }
+    if (req.method === "GET" && action === "attendance") {
+      const records = state.courses.flatMap(c => c.sessions.flatMap(s => s.records.filter(r => session.role === "teacher" || r.userId === session.id).map(r => ({ ...r, courseId: c.id, courseName: c.name, sessionTitle: s.title, code: s.code, closes: s.closes }))));
+      return json({ records });
+    }
+    if (req.method === "GET" && action === "progress") {
+      const courses = state.courses.filter(c => session.role === "teacher" || c.enrolled.includes(session.id)).map(c => ({ id: c.id, name: c.name, totalMaterials: c.materials.length, done: c.materials.filter(m => m.doneBy?.includes(session.id)).length, enrolled: c.enrolled.length, attended: c.sessions.reduce((n, s) => n + s.records.filter(r => r.userId === session.id).length, 0), sessions: c.sessions.length }));
+      return json({ courses });
+    }
+    return json({ error: "Unknown API action." }, 404);
+  } catch (error) {
+    console.error("Portal API error", error);
+    return json({ error: error.status ? error.message : "The server could not complete that request." }, error.status || 500);
+  } finally {
+    if (stateLock) await releaseStateLock(stateLock);
+  }
+}
