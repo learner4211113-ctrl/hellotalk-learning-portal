@@ -3,7 +3,8 @@ import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from
 
 const COOKIE = "ht_session";
 const SESSION_SECONDS = 60 * 60 * 10;
-const FILE_LIMIT = 4 * 1024 * 1024;
+const FILE_LIMIT = 20 * 1024 * 1024;
+const CHUNK_SIZE = 2 * 1024 * 1024;
 const seeds = [
   ["professional-english", "Professional English & Workplace Communication", "💼", "All levels · 8 units", "Build confidence for emails, meetings, presentations, and everyday workplace conversations."],
   ["ielts-preparation", "IELTS Preparation", "🎯", "Intermediate · 10 units", "Prepare for all four IELTS sections with practical strategies and guided practice."],
@@ -28,6 +29,7 @@ async function load() {
   state.users ??= [];
   state.submissions ??= [];
   state.attempts ??= [];
+  state.uploads ??= [];
   for (const c of state.courses) { c.enrolled ??= []; c.requests ??= []; c.materials ??= []; c.quizzes ??= []; c.assignments ??= []; c.sessions ??= []; }
   return state;
 }
@@ -73,7 +75,7 @@ export default async function handler(req) {
   let stateLock = null;
   try {
     // Dashboard reads are issued concurrently. Lock only mutations to avoid serializing reads.
-    if (req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-submit"].includes(action)) stateLock = await acquireStateLock();
+    if (req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-upload-start", "assignment-upload-chunk", "assignment-submit", "assignment-grade"].includes(action)) stateLock = await acquireStateLock();
     if (req.method === "GET" && action === "session") return json({ user: session ? { id: session.id, name: session.name, role: session.role } : null });
     if (req.method === "POST" && action === "register") {
       const { name, password } = await req.json();
@@ -123,7 +125,7 @@ export default async function handler(req) {
         }
         return data;
       });
-      const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(({ fileKey, ...x }) => x);
+      const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, uploadId, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(({ fileKey, uploadId, ...x }) => x);
       return json({ user: { id: session.id, name: session.name, role: session.role }, courses, submissions });
     }
     if (req.method === "POST" && action === "course-create") {
@@ -152,6 +154,12 @@ export default async function handler(req) {
       const id = uid(), fileKey = `materials/${id}`; await store.set(fileKey, new Blob([bytes], { type: mime || "application/octet-stream" }));
       c.materials.push({ id, fileKey, title: title.trim().slice(0, 160), type: String(type || "Lecture Slides"), filename: String(filename || "download").slice(0, 180), mime: String(mime || "application/octet-stream"), date: new Date().toISOString(), doneBy: [] });
       await save(state); return json({ ok: true }, 201);
+    }
+    if (req.method === "GET" && action === "file-part") {
+      const id = url.searchParams.get("id"), part = Number(url.searchParams.get("part")), sub = state.submissions.find(x => x.id === id);
+      if (!sub || !sub.uploadId || !Number.isInteger(part) || part < 0 || part >= sub.parts || (session.role !== "teacher" && sub.userId !== session.id)) return json({ error: "File not found or access denied." }, 404);
+      const blob = await store.get(`uploads/${sub.uploadId}/${part}`, { type: "blob" }); if (!blob) return json({ error: "File part is no longer available." }, 404);
+      return new Response(blob, { headers: { "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
     }
     if (req.method === "GET" && action === "file") {
       const id = url.searchParams.get("id"); let found = null, allowed = session.role === "teacher";
@@ -203,24 +211,54 @@ export default async function handler(req) {
       if (state.submissions.some(s => s.userId === session.id && s.itemId === quizId)) return json({ error: "This quiz has already been submitted." }, 409);
       const attempt = state.attempts.find(x => x.userId === session.id && x.quizId === quizId); if (!attempt || Date.now() > attempt.expiresAt) return json({ error: "The quiz timer expired. Your attempt was not accepted." }, 410);
       const score = quiz.questions.reduce((n, q, i) => n + (Number(answers?.[i]) === q.answer ? 1 : 0), 0);
-      state.submissions.push({ id: uid(), userId: session.id, name: session.name, itemId: quizId, type: "Quiz", title: quiz.title, courseId, courseName: c.name, score, total: quiz.questions.length, date: new Date().toISOString() }); await save(state); return json({ score, total: quiz.questions.length });
+      state.submissions.push({ id: uid(), userId: session.id, name: session.name, itemId: quizId, type: "Quiz", title: quiz.title, courseId, courseName: c.name, score, total: quiz.questions.length, gradeReleased: true, gradedAt: new Date().toISOString(), date: new Date().toISOString() }); await save(state); return json({ score, total: quiz.questions.length });
     }
     if (req.method === "POST" && action === "assignment-create") {
       requireRole(session, "teacher"); const body = await req.json(), c = byCourse(state, body.courseId);
       if (!body.title?.trim() || !body.closes) return json({ error: "Enter an assignment name and closing deadline." }, 400);
       c.assignments.push({ id: uid(), title: body.title.trim().slice(0, 160), instructions: String(body.instructions || "").slice(0, 2000), format: body.format || "PDF or video", closes: new Date(body.closes).toISOString() }); await save(state); return json({ ok: true }, 201);
     }
-    if (req.method === "POST" && action === "assignment-submit") {
+    if (req.method === "POST" && action === "assignment-upload-start") {
       requireRole(session, "student"); const body = await req.json(), c = byCourse(state, body.courseId), a = c.assignments.find(x => x.id === body.assignmentId);
       if (!a || !c.enrolled.includes(session.id)) return json({ error: "Assignment not found or unavailable." }, 404);
       if (new Date(a.closes) < new Date()) return json({ error: "The submission deadline has passed." }, 410);
       if (state.submissions.some(s => s.userId === session.id && s.itemId === a.id)) return json({ error: "You already submitted this assignment." }, 409);
-      const bytes = Buffer.from(String(body.data || ""), "base64"); if (!bytes.length || bytes.length > FILE_LIMIT) return json({ error: "Choose a file up to 4 MB." }, 400);
-      if (!(body.mime === "application/pdf" || String(body.mime).startsWith("video/"))) return json({ error: "Assignments must be a PDF or video." }, 415);
-      if (a.format === "PDF" && body.mime !== "application/pdf") return json({ error: "This assignment accepts PDF files only." }, 415);
-      if (a.format === "Video" && !String(body.mime).startsWith("video/")) return json({ error: "This assignment accepts video files only." }, 415);
-      const id = uid(), fileKey = `submissions/${id}`; await store.set(fileKey, new Blob([bytes], { type: body.mime || "application/octet-stream" }));
-      state.submissions.push({ id, fileKey, userId: session.id, name: session.name, itemId: a.id, type: "Assignment", title: a.title, courseId: c.id, courseName: c.name, filename: String(body.filename || "submission"), mime: String(body.mime || "application/octet-stream"), date: new Date().toISOString() }); await save(state); return json({ ok: true }, 201);
+      const size = Number(body.size), mime = String(body.mime || "");
+      if (!Number.isSafeInteger(size) || size < 1 || size > FILE_LIMIT) return json({ error: "Choose a file up to 20 MB." }, 400);
+      if (!(mime === "application/pdf" || mime.startsWith("video/"))) return json({ error: "Assignments must be a PDF or video." }, 415);
+      if (a.format === "PDF" && mime !== "application/pdf") return json({ error: "This assignment accepts PDF files only." }, 415);
+      if (a.format === "Video" && !mime.startsWith("video/")) return json({ error: "This assignment accepts video files only." }, 415);
+      const uploadId = uid(), parts = Math.ceil(size / CHUNK_SIZE);
+      state.uploads.push({ id: uploadId, userId: session.id, assignmentId: a.id, courseId: c.id, filename: String(body.filename || "submission").slice(0, 180), mime, size, parts, createdAt: Date.now() });
+      await save(state); return json({ uploadId, parts, chunkSize: CHUNK_SIZE }, 201);
+    }
+    if (req.method === "POST" && action === "assignment-upload-chunk") {
+      requireRole(session, "student"); const body = await req.json(), upload = state.uploads.find(x => x.id === body.uploadId && x.userId === session.id);
+      const part = Number(body.part), bytes = Buffer.from(String(body.data || ""), "base64");
+      if (!upload || !Number.isInteger(part) || part < 0 || part >= upload.parts) return json({ error: "Upload session not found." }, 404);
+      const expected = part === upload.parts - 1 ? upload.size - CHUNK_SIZE * part : CHUNK_SIZE;
+      if (bytes.length !== expected) return json({ error: "The file chunk was incomplete. Please try again." }, 400);
+      await store.set(`uploads/${upload.id}/${part}`, new Blob([bytes], { type: upload.mime })); return json({ ok: true });
+    }
+    if (req.method === "POST" && action === "assignment-submit") {
+      requireRole(session, "student"); const { courseId, assignmentId, uploadId } = await req.json(), c = byCourse(state, courseId), a = c.assignments.find(x => x.id === assignmentId);
+      if (!a || !c.enrolled.includes(session.id)) return json({ error: "Assignment not found or unavailable." }, 404);
+      if (new Date(a.closes) < new Date()) return json({ error: "The submission deadline has passed." }, 410);
+      if (state.submissions.some(s => s.userId === session.id && s.itemId === a.id)) return json({ error: "You already submitted this assignment." }, 409);
+      const upload = state.uploads.find(x => x.id === uploadId && x.userId === session.id && x.assignmentId === a.id);
+      if (!upload) return json({ error: "Upload session not found." }, 404);
+      for (let part = 0; part < upload.parts; part++) if (!(await store.get(`uploads/${upload.id}/${part}`, { type: "blob" }))) return json({ error: "The file upload is incomplete. Please submit again." }, 400);
+      const id = uid();
+      state.submissions.push({ id, uploadId: upload.id, parts: upload.parts, size: upload.size, userId: session.id, name: session.name, itemId: a.id, type: "Assignment", title: a.title, courseId: c.id, courseName: c.name, filename: upload.filename, mime: upload.mime, date: new Date().toISOString() });
+      state.uploads = state.uploads.filter(x => x.id !== upload.id); await save(state); return json({ ok: true }, 201);
+    }
+    if (req.method === "POST" && action === "assignment-grade") {
+      requireRole(session, "teacher"); const body = await req.json(), sub = state.submissions.find(x => x.id === body.submissionId && x.type === "Assignment");
+      if (!sub) return json({ error: "Student submission not found." }, 404);
+      const total = Number(body.total), score = Number(body.score);
+      if (!Number.isFinite(total) || total <= 0 || total > 1000 || !Number.isFinite(score) || score < 0 || score > total) return json({ error: "Enter a valid mark and maximum score." }, 400);
+      sub.score = score; sub.total = total; sub.feedback = String(body.feedback || "").trim().slice(0, 4000); sub.gradedAt = new Date().toISOString(); sub.gradeReleased = Boolean(body.release);
+      await save(state); return json({ ok: true });
     }
     if (req.method === "GET" && action === "attendance") {
       const records = state.courses.flatMap(c => c.sessions.flatMap(s => s.records.filter(r => session.role === "teacher" || r.userId === session.id).map(r => ({ ...r, courseId: c.id, courseName: c.name, sessionTitle: s.title, code: s.code, closes: s.closes }))));
