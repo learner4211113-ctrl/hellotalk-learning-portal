@@ -125,7 +125,7 @@ export default async function handler(req) {
         }
         return data;
       });
-      const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, uploadId, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(({ fileKey, uploadId, ...x }) => x);
+      const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, uploadId, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(x => { const { fileKey, uploadId, ...safe } = x; if (x.type === "Assignment" && !x.gradeReleased) { delete safe.score; delete safe.total; delete safe.feedback; delete safe.gradedAt; safe.graded = x.score !== undefined; } return safe; });
       return json({ user: { id: session.id, name: session.name, role: session.role }, courses, submissions });
     }
     if (req.method === "POST" && action === "course-create") {
