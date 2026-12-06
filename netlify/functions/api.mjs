@@ -15,6 +15,7 @@ const seeds = [
 ];
 const store = getStore("hellotalk-learning-portal", { region: "ap-southeast-1" });
 const uid = () => randomBytes(12).toString("hex");
+function makeStudentId(users) { const used = new Set(users.map(x => x.studentId).filter(Boolean)); let id; do { id = `HK${String(10000 + randomBytes(4).readUInt32BE(0) % 90000)}`; } while (used.has(id)); return id; }
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers } });
 
 async function load() {
@@ -30,6 +31,10 @@ async function load() {
   state.submissions ??= [];
   state.attempts ??= [];
   state.uploads ??= [];
+  state.messages ??= [];
+  let assignedStudentIds = false;
+  for (const user of state.users) if (user.role === "student" && !user.studentId) { user.studentId = makeStudentId(state.users); assignedStudentIds = true; }
+  if (assignedStudentIds) await save(state);
   for (const c of state.courses) { c.enrolled ??= []; c.requests ??= []; c.materials ??= []; c.quizzes ??= []; c.assignments ??= []; c.sessions ??= []; }
   return state;
 }
@@ -75,7 +80,7 @@ export default async function handler(req) {
   let stateLock = null;
   try {
     // Dashboard reads are issued concurrently. Lock only mutations to avoid serializing reads.
-    if (req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-upload-start", "assignment-upload-chunk", "assignment-submit", "assignment-grade"].includes(action)) stateLock = await acquireStateLock();
+    if (req.method === "POST" && ["register", "login", "teacher-login", "course-create", "course-request", "course-approve", "material-upload", "material-done", "attendance-create", "attendance-checkin", "quiz-create", "quiz-start", "quiz-submit", "assignment-create", "assignment-upload-start", "assignment-upload-chunk", "assignment-submit", "assignment-grade", "message-send", "messages-read"].includes(action)) stateLock = await acquireStateLock();
     if (req.method === "GET" && action === "session") return json({ user: session ? { id: session.id, name: session.name, role: session.role } : null });
     if (req.method === "POST" && action === "register") {
       const { name, password } = await req.json();
@@ -83,10 +88,10 @@ export default async function handler(req) {
       if (["ayesha", "teacher"].includes(name.trim().toLocaleLowerCase())) return json({ error: "That ID is reserved." }, 409);
       const state = await load(), normalized = name.trim().toLocaleLowerCase();
       if (state.users.some(u => u.key === normalized)) return json({ error: "That student ID already has an account. Sign in instead." }, 409);
-      const user = { id: uid(), key: normalized, name: name.trim(), role: "student", salt: randomBytes(16).toString("hex") };
+      const user = { id: uid(), studentId: makeStudentId(state.users), key: normalized, name: name.trim(), role: "student", salt: randomBytes(16).toString("hex") };
       user.password = passwordHash(password, user.salt);
       state.users.push(user); await save(state);
-      return json({ user: { id: user.id, name: user.name, role: user.role } }, 201, { "Set-Cookie": cookie(sessionFor(user)) });
+      return json({ user: { id: user.id, studentId: user.studentId, name: user.name, role: user.role } }, 201, { "Set-Cookie": cookie(sessionFor(user)) });
     }
     if (req.method === "POST" && action === "teacher-login") {
       const { password } = await req.json();
@@ -103,10 +108,11 @@ export default async function handler(req) {
       if (["ayesha", "teacher"].includes(String(name || "").trim().toLocaleLowerCase())) return json({ error: "Use the private teacher sign-in page." }, 403);
       const state = await load();
       const rateKey = await loginRateKey(req, name || "");
-      const u = state.users.find(x => x.key === String(name || "").trim().toLocaleLowerCase());
+      const loginId = String(name || "").trim();
+      const u = state.users.find(x => x.key === loginId.toLocaleLowerCase() || x.studentId === loginId.toLocaleUpperCase());
       if (!u || !constantTimeEqual(passwordHash(String(password || ""), u.salt), u.password)) { await failedLogin(rateKey); return json({ error: "Incorrect student ID or password." }, 401); }
       await store.delete(rateKey);
-      return json({ user: { id: u.id, name: u.name, role: "student" } }, 200, { "Set-Cookie": cookie(sessionFor(u)) });
+      return json({ user: { id: u.id, studentId: u.studentId, name: u.name, role: "student" } }, 200, { "Set-Cookie": cookie(sessionFor(u)) });
     }
     if (req.method === "POST" && action === "logout") return json({ ok: true }, 200, { "Set-Cookie": cookie("", 0) });
     if (!session) return json({ error: "Please sign in to continue." }, 401);
@@ -126,7 +132,9 @@ export default async function handler(req) {
         return data;
       });
       const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, uploadId, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(x => { const { fileKey, uploadId, ...safe } = x; if (x.type === "Assignment" && !x.gradeReleased) { delete safe.score; delete safe.total; delete safe.feedback; delete safe.gradedAt; safe.graded = x.score !== undefined; } return safe; });
-      return json({ user: { id: session.id, name: session.name, role: session.role }, courses, submissions });
+      const student = session.role === "student" ? state.users.find(u => u.id === session.id) : null;
+      const students = session.role === "teacher" ? state.users.filter(u => u.role === "student").map(({ id, name, studentId }) => ({ id, name, studentId })) : undefined;
+      return json({ user: { id: session.id, name: session.name, role: session.role, studentId: student?.studentId || null }, courses, submissions, students });
     }
     if (req.method === "POST" && action === "course-create") {
       requireRole(session, "teacher"); const body = await req.json();
@@ -259,6 +267,42 @@ export default async function handler(req) {
       if (!Number.isFinite(total) || total <= 0 || total > 1000 || !Number.isFinite(score) || score < 0 || score > total) return json({ error: "Enter a valid mark and maximum score." }, 400);
       sub.score = score; sub.total = total; sub.feedback = String(body.feedback || "").trim().slice(0, 4000); sub.gradedAt = new Date().toISOString(); sub.gradeReleased = Boolean(body.release);
       await save(state); return json({ ok: true });
+    }
+    if (req.method === "GET" && action === "messages") {
+      const requestedStudent = url.searchParams.get("studentId");
+      let studentId;
+      if (session.role === "teacher") {
+        const student = state.users.find(u => u.id === requestedStudent && u.role === "student");
+        if (!student) return json({ error: "Choose a student to open the conversation." }, 400);
+        studentId = student.id;
+      } else studentId = session.id;
+      const thread = state.messages.filter(m => (m.senderId === studentId && m.recipientId === "teacher-ayesha") || (m.senderId === "teacher-ayesha" && m.recipientId === studentId)).slice(-200);
+      return json({ messages: thread });
+    }
+    if (req.method === "POST" && action === "message-send") {
+      const body = await req.json(), text = String(body.text || "").trim();
+      if (!text || text.length > 4000) return json({ error: "Write a message of 1 to 4,000 characters." }, 400);
+      let recipientId;
+      if (session.role === "teacher") {
+        const recipient = state.users.find(u => u.id === body.studentId && u.role === "student");
+        if (!recipient) return json({ error: "Student not found." }, 404);
+        recipientId = recipient.id;
+      } else { requireRole(session, "student"); recipientId = "teacher-ayesha"; }
+      const msg = { id: uid(), senderId: session.id, senderName: session.name, recipientId, recipientName: recipientId === "teacher-ayesha" ? "Nurzati Iwani Othman Nurbanu" : state.users.find(u => u.id === recipientId)?.name, text, sentAt: new Date().toISOString(), readAt: null };
+      state.messages.push(msg); await save(state); return json({ message: msg }, 201);
+    }
+    if (req.method === "POST" && action === "messages-read") {
+      let studentId;
+      if (session.role === "teacher") {
+        studentId = String((await req.json()).studentId || "");
+        if (!state.users.some(u => u.id === studentId && u.role === "student")) return json({ error: "Student not found." }, 404);
+      } else { requireRole(session, "student"); studentId = session.id; }
+      let changed = false;
+      for (const msg of state.messages) {
+        const inThread = (msg.senderId === studentId && msg.recipientId === "teacher-ayesha") || (msg.senderId === "teacher-ayesha" && msg.recipientId === studentId);
+        if (inThread && msg.recipientId === session.id && !msg.readAt) { msg.readAt = new Date().toISOString(); changed = true; }
+      }
+      if (changed) await save(state); return json({ ok: true });
     }
     if (req.method === "GET" && action === "attendance") {
       const records = state.courses.flatMap(c => c.sessions.flatMap(s => s.records.filter(r => session.role === "teacher" || r.userId === session.id).map(r => ({ ...r, courseId: c.id, courseName: c.name, sessionTitle: s.title, code: s.code, closes: s.closes }))));
