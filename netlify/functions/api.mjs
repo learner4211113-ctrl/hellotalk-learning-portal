@@ -15,7 +15,7 @@ const seeds = [
 ];
 const store = getStore("hellotalk-learning-portal", { region: "ap-southeast-1" });
 const uid = () => randomBytes(12).toString("hex");
-function makeStudentId(users) { const used = new Set(users.map(x => x.studentId).filter(Boolean)); let id; do { id = `HK${String(10000 + randomBytes(4).readUInt32BE(0) % 90000)}`; } while (used.has(id)); return id; }
+function makeStudentId(users) { const used = new Set(users.flatMap(x => [x.studentId, x.key]).filter(Boolean).map(x => String(x).toLocaleUpperCase())); let id; do { id = `HK${String(10000 + randomBytes(4).readUInt32BE(0) % 90000)}`; } while (used.has(id)); return id; }
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers } });
 
 async function load() {
@@ -109,7 +109,7 @@ export default async function handler(req) {
       const state = await load();
       const rateKey = await loginRateKey(req, name || "");
       const loginId = String(name || "").trim();
-      const u = state.users.find(x => x.key === loginId.toLocaleLowerCase() || x.studentId === loginId.toLocaleUpperCase());
+      const u = state.users.find(x => x.studentId === loginId.toLocaleUpperCase()) || state.users.find(x => x.key === loginId.toLocaleLowerCase());
       if (!u || !constantTimeEqual(passwordHash(String(password || ""), u.salt), u.password)) { await failedLogin(rateKey); return json({ error: "Incorrect student ID or password." }, 401); }
       await store.delete(rateKey);
       return json({ user: { id: u.id, studentId: u.studentId, name: u.name, role: "student" } }, 200, { "Set-Cookie": cookie(sessionFor(u)) });
