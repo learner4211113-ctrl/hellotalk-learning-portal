@@ -5,6 +5,13 @@ const COOKIE = "ht_session";
 const SESSION_SECONDS = 60 * 60 * 10;
 const FILE_LIMIT = 20 * 1024 * 1024;
 const CHUNK_SIZE = 2 * 1024 * 1024;
+const VIDEO_MIME_BY_EXTENSION = { mp4: "video/mp4", m4v: "video/x-m4v", mov: "video/quicktime", webm: "video/webm", ogv: "video/ogg", avi: "video/x-msvideo", "3gp": "video/3gpp", mkv: "video/x-matroska" };
+function normalizeSubmissionMime(mime, filename) {
+  const type = String(mime || "").toLocaleLowerCase();
+  if (type === "application/pdf" || type.startsWith("video/")) return type;
+  const extension = String(filename || "").split(".").pop()?.toLocaleLowerCase();
+  return VIDEO_MIME_BY_EXTENSION[extension] || type;
+}
 const seeds = [
   ["professional-english", "Professional English & Workplace Communication", "💼", "All levels · 8 units", "Build confidence for emails, meetings, presentations, and everyday workplace conversations."],
   ["ielts-preparation", "IELTS Preparation", "🎯", "Intermediate · 10 units", "Prepare for all four IELTS sections with practical strategies and guided practice."],
@@ -232,13 +239,13 @@ export default async function handler(req) {
       if (!a || !c.enrolled.includes(session.id)) return json({ error: "Assignment not found or unavailable." }, 404);
       if (new Date(a.closes) < new Date()) return json({ error: "The submission deadline has passed." }, 410);
       if (state.submissions.some(s => s.userId === session.id && s.itemId === a.id)) return json({ error: "You already submitted this assignment." }, 409);
-      const size = Number(body.size), mime = String(body.mime || "");
+      const size = Number(body.size), filename = String(body.filename || "submission").slice(0, 180), mime = normalizeSubmissionMime(body.mime, filename);
       if (!Number.isSafeInteger(size) || size < 1 || size > FILE_LIMIT) return json({ error: "Choose a file up to 20 MB." }, 400);
-      if (!(mime === "application/pdf" || mime.startsWith("video/"))) return json({ error: "Assignments must be a PDF or video." }, 415);
+      if (!(mime === "application/pdf" || mime.startsWith("video/"))) return json({ error: "Choose a PDF or a supported video file (MP4, MOV, M4V, WEBM, OGV, AVI, 3GP, or MKV)." }, 415);
       if (a.format === "PDF" && mime !== "application/pdf") return json({ error: "This assignment accepts PDF files only." }, 415);
       if (a.format === "Video" && !mime.startsWith("video/")) return json({ error: "This assignment accepts video files only." }, 415);
       const uploadId = uid(), parts = Math.ceil(size / CHUNK_SIZE);
-      state.uploads.push({ id: uploadId, userId: session.id, assignmentId: a.id, courseId: c.id, filename: String(body.filename || "submission").slice(0, 180), mime, size, parts, createdAt: Date.now() });
+      state.uploads.push({ id: uploadId, userId: session.id, assignmentId: a.id, courseId: c.id, filename, mime, size, parts, createdAt: Date.now() });
       await save(state); return json({ uploadId, parts, chunkSize: CHUNK_SIZE }, 201);
     }
     if (req.method === "POST" && action === "assignment-upload-chunk") {
