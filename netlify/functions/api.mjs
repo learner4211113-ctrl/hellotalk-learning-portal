@@ -134,7 +134,8 @@ export default async function handler(req) {
       const submissions = session.role === "teacher" ? state.submissions.map(({ fileKey, uploadId, ...x }) => x) : state.submissions.filter(x => x.userId === session.id).map(x => { const { fileKey, uploadId, ...safe } = x; if (x.type === "Assignment" && !x.gradeReleased) { delete safe.score; delete safe.total; delete safe.feedback; delete safe.gradedAt; safe.graded = x.score !== undefined; } return safe; });
       const student = session.role === "student" ? state.users.find(u => u.id === session.id) : null;
       const students = session.role === "teacher" ? state.users.filter(u => u.role === "student").map(({ id, name, studentId }) => ({ id, name, studentId })) : undefined;
-      return json({ user: { id: session.id, name: session.name, role: session.role, studentId: student?.studentId || null }, courses, submissions, students });
+      const messageSummary = session.role === "teacher" ? state.users.filter(u => u.role === "student").map(u => { const thread = state.messages.filter(m => (m.senderId === u.id && m.recipientId === "teacher-ayesha") || (m.senderId === "teacher-ayesha" && m.recipientId === u.id)); return { studentId: u.id, unread: thread.filter(m => m.recipientId === "teacher-ayesha" && !m.readAt).length, lastMessage: thread.at(-1)?.text || "", lastAt: thread.at(-1)?.sentAt || "" }; }) : undefined;
+      return json({ user: { id: session.id, name: session.name, role: session.role, studentId: student?.studentId || null }, courses, submissions, students, messageSummary });
     }
     if (req.method === "POST" && action === "course-create") {
       requireRole(session, "teacher"); const body = await req.json();
