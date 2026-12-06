@@ -10,7 +10,10 @@
 - APU-ধাঁচের 6-সংখ্যার উপস্থিতি কোড, মেয়াদ, একবার check-in, শিক্ষার্থীভিত্তিক উপস্থিতি রেজিস্টার।
 - শিক্ষক timed multiple-choice quiz এবং deadline-সহ assignment বানাতে পারেন। কুইজের সঠিক উত্তর সার্ভারে থাকে এবং ফল সার্ভার হিসাব করে।
 - শিক্ষার্থীরা PDF/video assignment জমা দিতে পারে; শিক্ষক জমা ডাউনলোড করতে পারেন।
-- কোর্সভিত্তিক পড়ার অগ্রগতি, উপস্থিতি ও কুইজের ফল।\n- প্রত্যেক শিক্ষার্থীর আলাদা `HK12345`-ধাঁচের HelloTalk Learning ID থাকে; ID card-এ নাম, ID এবং HelloTalk logo দেখায়, এবং এই ID দিয়ে sign in করা যায়।\n- শিক্ষক ও শিক্ষার্থীর মধ্যে private text-message inbox, unread count এবং conversation history।\n- শিক্ষক grade ও feedback গোপন রাখতে বা প্রকাশ করতে পারেন; প্রকাশিত module results APU undergraduate grade-point bands-এর reference format দেখায়।
+- কোর্সভিত্তিক পড়ার অগ্রগতি, উপস্থিতি ও কুইজের ফল।
+- প্রত্যেক শিক্ষার্থীর আলাদা `HK12345`-ধাঁচের HelloTalk Learning ID থাকে; ID card-এ নাম, ID এবং HelloTalk logo দেখায়, এবং এই ID দিয়ে sign in করা যায়।
+- শিক্ষক ও শিক্ষার্থীর মধ্যে private text-message inbox, unread count এবং conversation history।
+- শিক্ষক grade ও feedback গোপন রাখতে বা প্রকাশ করতে পারেন; প্রকাশিত module results APU undergraduate grade-point bands-এর reference format দেখায়।
 
 ## নিরাপত্তা ও ডেটা
 
