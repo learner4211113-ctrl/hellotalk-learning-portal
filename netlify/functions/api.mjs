@@ -132,7 +132,7 @@ export default async function handler(req) {
           data.requests = c.requests.filter(r => r.userId === session.id).map(({ userId, name }) => ({ userId, name }));
           data.enrolled = c.enrolled.includes(session.id) ? [session.id] : [];
           data.materials = c.enrolled.includes(session.id) ? c.materials.map(({ doneBy = [], ...m }) => ({ ...m, doneBy: doneBy.includes(session.id) ? [session.id] : [] })) : [];
-          data.quizzes = c.enrolled.includes(session.id) ? c.quizzes.map(({ id, title, minutes, closes, questions }) => ({ id, title, minutes, closes, questionCount: questions.length, totalMarks: questions.reduce((n, q) => n + Number(q.points || 1), 0) })) : [];
+          data.quizzes = c.enrolled.includes(session.id) ? c.quizzes.map(({ id, title, minutes, opens, closes, questions }) => ({ id, title, minutes, opens, closes, questionCount: questions.length, totalMarks: questions.reduce((n, q) => n + Number(q.points || 1), 0) })) : [];
           data.assignments = c.enrolled.includes(session.id) ? c.assignments : [];
           data.sessions = c.enrolled.includes(session.id) ? c.sessions.map(x => ({ id: x.id, title: x.title, closes: x.closes })) : [];
         }
@@ -206,17 +206,21 @@ export default async function handler(req) {
     if (req.method === "POST" && action === "quiz-create") {
       requireRole(session, "teacher"); const body = await req.json(), c = byCourse(state, body.courseId);
       if (!body.title?.trim() || !Array.isArray(body.questions) || !body.questions.length) return json({ error: "Add a title and at least one question." }, 400);
-      const quiz = { id: uid(), title: body.title.trim().slice(0, 160), minutes: Math.min(180, Math.max(1, Number(body.minutes) || 20)), closes: body.closes || "", questions: body.questions.slice(0, 60).map(q => ({ question: String(q.question || "").slice(0, 500), options: (q.options || []).slice(0, 6).map(x => String(x).slice(0, 240)), answer: Math.max(0, Number(q.answer) || 0), points: Math.min(100, Math.max(0.5, Number(q.points ?? body.marksPerQuestion) || 1)) })) };
+      const opens = body.opens ? new Date(body.opens) : null, closes = body.closes ? new Date(body.closes) : null;
+      if ((opens && !Number.isFinite(opens.getTime())) || (closes && !Number.isFinite(closes.getTime())) || (opens && closes && opens >= closes)) return json({ error: "Check that the opening time is before the closing time." }, 400);
+      const quiz = { id: uid(), title: body.title.trim().slice(0, 160), minutes: Math.min(180, Math.max(1, Number(body.minutes) || 20)), opens: opens?.toISOString() || "", closes: closes?.toISOString() || "", questions: body.questions.slice(0, 60).map(q => ({ question: String(q.question || "").slice(0, 500), options: (q.options || []).slice(0, 6).map(x => String(x).slice(0, 240)), answer: Math.max(0, Number(q.answer) || 0), points: Math.min(100, Math.max(0.5, Number(q.points ?? body.marksPerQuestion) || 1)) })) };
       if (quiz.questions.some(q => !q.question || q.options.length < 2 || q.answer >= q.options.length)) return json({ error: "Every quiz question needs text, two choices, and a valid correct answer." }, 400);
       c.quizzes.push(quiz); await save(state); return json({ ok: true }, 201);
     }
     if (req.method === "POST" && action === "quiz-start") {
       requireRole(session, "student"); const { courseId, quizId } = await req.json(), c = byCourse(state, courseId), quiz = c.quizzes.find(x => x.id === quizId);
       if (!c.enrolled.includes(session.id) || !quiz) return json({ error: "Quiz not found or unavailable." }, 404);
+      if (quiz.opens && new Date(quiz.opens) > new Date()) return json({ error: `This quiz opens at ${new Date(quiz.opens).toLocaleString()}.` }, 403);
+      if (quiz.opens && new Date(quiz.opens) > new Date()) return json({ error: "This quiz has not opened yet." }, 403);
       if (quiz.closes && new Date(quiz.closes) < new Date()) return json({ error: "This quiz is closed." }, 410);
       if (state.submissions.some(s => s.userId === session.id && s.itemId === quizId)) return json({ error: "This quiz has already been submitted." }, 409);
       let attempt = state.attempts.find(x => x.userId === session.id && x.quizId === quizId);
-      if (!attempt) { const startedAt = Date.now(); attempt = { id: uid(), userId: session.id, quizId, courseId, startedAt, expiresAt: startedAt + quiz.minutes * 60000 }; state.attempts.push(attempt); await save(state); }
+      if (!attempt) { const startedAt = Date.now(); attempt = { id: uid(), userId: session.id, quizId, courseId, startedAt, expiresAt: Math.min(startedAt + quiz.minutes * 60000, quiz.closes ? Date.parse(quiz.closes) : Infinity) }; state.attempts.push(attempt); await save(state); }
       if (Date.now() > attempt.expiresAt) return json({ error: "Your quiz time has ended." }, 410);
       return json({ title: quiz.title, expiresAt: attempt.expiresAt, questions: quiz.questions.map(q => ({ question: q.question, options: q.options, points: Number(q.points || 1) })), totalMarks: quiz.questions.reduce((n, q) => n + Number(q.points || 1), 0) });
     }
