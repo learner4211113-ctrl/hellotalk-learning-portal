@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from
 
 const COOKIE = "ht_session";
 const SESSION_SECONDS = 60 * 60 * 10;
-const FILE_LIMIT = 20 * 1024 * 1024;
+const FILE_LIMIT = 100 * 1024 * 1024;
 const CHUNK_SIZE = 2 * 1024 * 1024;
 const VIDEO_MIME_BY_EXTENSION = { mp4: "video/mp4", m4v: "video/x-m4v", mov: "video/quicktime", webm: "video/webm", ogv: "video/ogg", avi: "video/x-msvideo", "3gp": "video/3gpp", mkv: "video/x-matroska" };
 function normalizeSubmissionMime(mime, filename) {
@@ -208,8 +208,8 @@ export default async function handler(req) {
       if (!body.title?.trim() || !Array.isArray(body.questions) || !body.questions.length) return json({ error: "Add a title and at least one question." }, 400);
       const opens = body.opens ? new Date(body.opens) : null, closes = body.closes ? new Date(body.closes) : null;
       if ((opens && !Number.isFinite(opens.getTime())) || (closes && !Number.isFinite(closes.getTime())) || (opens && closes && opens >= closes)) return json({ error: "Check that the opening time is before the closing time." }, 400);
-      const quiz = { id: uid(), title: body.title.trim().slice(0, 160), minutes: Math.min(180, Math.max(1, Number(body.minutes) || 20)), opens: opens?.toISOString() || "", closes: closes?.toISOString() || "", questions: body.questions.slice(0, 60).map(q => ({ question: String(q.question || "").slice(0, 500), options: (q.options || []).slice(0, 6).map(x => String(x).slice(0, 240)), answer: Math.max(0, Number(q.answer) || 0), points: Math.min(100, Math.max(0.5, Number(q.points ?? body.marksPerQuestion) || 1)) })) };
-      if (quiz.questions.some(q => !q.question || q.options.length < 2 || q.answer >= q.options.length)) return json({ error: "Every quiz question needs text, two choices, and a valid correct answer." }, 400);
+      const quiz = { id: uid(), title: body.title.trim().slice(0, 160), minutes: Math.min(180, Math.max(1, Number(body.minutes) || 20)), opens: opens?.toISOString() || "", closes: closes?.toISOString() || "", questions: body.questions.slice(0, 60).map(q => ({ question: String(q.question || "").slice(0, 4000), kind: q.kind === "written" ? "written" : "mcq", image: typeof q.image === "string" && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(q.image) && q.image.length <= 350000 ? q.image : "", options: (q.options || []).slice(0, 6).map(x => String(x).slice(0, 240)), answer: Math.max(0, Number(q.answer) || 0), points: Math.min(100, Math.max(0.5, Number(q.points ?? body.marksPerQuestion) || 1)) })) };
+      if (quiz.questions.some(q => !q.question.trim() || (q.kind !== "written" && (q.options.length < 2 || q.answer >= q.options.length)))) return json({ error: "Every quiz question needs text, two choices, and a valid correct answer." }, 400);
       c.quizzes.push(quiz); await save(state); return json({ ok: true }, 201);
     }
     if (req.method === "POST" && action === "quiz-start") {
@@ -222,7 +222,7 @@ export default async function handler(req) {
       let attempt = state.attempts.find(x => x.userId === session.id && x.quizId === quizId);
       if (!attempt) { const startedAt = Date.now(); attempt = { id: uid(), userId: session.id, quizId, courseId, startedAt, expiresAt: Math.min(startedAt + quiz.minutes * 60000, quiz.closes ? Date.parse(quiz.closes) : Infinity) }; state.attempts.push(attempt); await save(state); }
       if (Date.now() > attempt.expiresAt) return json({ error: "Your quiz time has ended." }, 410);
-      return json({ title: quiz.title, expiresAt: attempt.expiresAt, questions: quiz.questions.map(q => ({ question: q.question, options: q.options, points: Number(q.points || 1) })), totalMarks: quiz.questions.reduce((n, q) => n + Number(q.points || 1), 0) });
+      return json({ title: quiz.title, expiresAt: attempt.expiresAt, questions: quiz.questions.map(q => ({ question: q.question, kind: q.kind, image: q.image, options: q.options, points: Number(q.points || 1) })), totalMarks: quiz.questions.reduce((n, q) => n + Number(q.points || 1), 0) });
     }
     if (req.method === "POST" && action === "quiz-submit") {
       requireRole(session, "student"); const { courseId, quizId, answers } = await req.json(), c = byCourse(state, courseId), quiz = c.quizzes.find(x => x.id === quizId);
@@ -230,8 +230,8 @@ export default async function handler(req) {
       if (quiz.closes && new Date(quiz.closes) < new Date()) return json({ error: "This quiz is closed." }, 410);
       if (state.submissions.some(s => s.userId === session.id && s.itemId === quizId)) return json({ error: "This quiz has already been submitted." }, 409);
       const attempt = state.attempts.find(x => x.userId === session.id && x.quizId === quizId); if (!attempt || Date.now() > attempt.expiresAt) return json({ error: "The quiz timer expired. Your attempt was not accepted." }, 410);
-      const score = quiz.questions.reduce((n, q, i) => n + (Number(answers?.[i]) === q.answer ? Number(q.points || 1) : 0), 0), totalMarks = quiz.questions.reduce((n, q) => n + Number(q.points || 1), 0);
-      state.submissions.push({ id: uid(), userId: session.id, name: session.name, itemId: quizId, type: "Quiz", title: quiz.title, courseId, courseName: c.name, score, total: totalMarks, gradeReleased: true, gradedAt: new Date().toISOString(), date: new Date().toISOString() }); await save(state); return json({ score, total: quiz.questions.length });
+      const score = quiz.questions.reduce((n, q, i) => n + (q.kind !== "written" && answers?.[i] != null && Number(answers[i]) === q.answer ? Number(q.points || 1) : 0), 0), totalMarks = quiz.questions.reduce((n, q) => n + Number(q.points || 1), 0);
+      const manual = quiz.questions.some(q => q.kind === "written"); const responses = quiz.questions.map((q,i)=>({question:q.question, points:q.points, answer:q.kind === "written" ? String(answers?.[i] ?? "").slice(0,20000) : (q.options[answers?.[i]] ?? "Unanswered"), earned:q.kind === "written" ? null : (answers?.[i] != null && Number(answers[i]) === q.answer ? q.points : 0)})); state.submissions.push({ id: uid(), userId: session.id, name: session.name, itemId: quizId, type: manual ? "Assignment" : "Quiz", title: quiz.title, courseId, courseName: c.name, ...(manual ? {responses, autoScore:score, maxMarks:totalMarks, gradeReleased:false} : {score,total:totalMarks,gradeReleased:true,gradedAt:new Date().toISOString()}), date:new Date().toISOString() }); await save(state); return json(manual ? {pending:true,total:totalMarks} : {score,total:totalMarks});
     }
     if (req.method === "POST" && action === "assignment-create") {
       requireRole(session, "teacher"); const body = await req.json(), c = byCourse(state, body.courseId);
@@ -244,7 +244,7 @@ export default async function handler(req) {
       if (new Date(a.closes) < new Date()) return json({ error: "The submission deadline has passed." }, 410);
       if (state.submissions.some(s => s.userId === session.id && s.itemId === a.id)) return json({ error: "You already submitted this assignment." }, 409);
       const size = Number(body.size), filename = String(body.filename || "submission").slice(0, 180), mime = normalizeSubmissionMime(body.mime, filename);
-      if (!Number.isSafeInteger(size) || size < 1 || size > FILE_LIMIT) return json({ error: "Choose a file up to 20 MB." }, 400);
+      if (!Number.isSafeInteger(size) || size < 1 || size > FILE_LIMIT) return json({ error: "Choose a file up to 100 MB." }, 400);
       if (!(mime === "application/pdf" || mime.startsWith("video/"))) return json({ error: "Choose a PDF or a supported video file (MP4, MOV, M4V, WEBM, OGV, AVI, 3GP, or MKV)." }, 415);
       if (a.format === "PDF" && mime !== "application/pdf") return json({ error: "This assignment accepts PDF files only." }, 415);
       if (a.format === "Video" && !mime.startsWith("video/")) return json({ error: "This assignment accepts video files only." }, 415);
